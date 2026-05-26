@@ -15,3 +15,29 @@ A few resources to get you started if this is your first Flutter project:
 For help getting started with Flutter development, view the
 [online documentation](https://docs.flutter.dev/), which offers tutorials,
 samples, guidance on mobile development, and a full API reference.
+
+
+# Smart Guardian
+
+IoT-based Smart Home Security System using:
+
+- Flutter
+- ESP32
+- MQTT
+- Firebase
+
+## Features
+
+- Login System
+- Live Camera Streaming
+- Intrusion Detection
+- Alert History
+- MQTT Communication
+- Firebase Integration
+
+## Tech Stack
+
+- Flutter
+- Firebase
+- ESP32-CAM
+- HiveMQ MQTT
