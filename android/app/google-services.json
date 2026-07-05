@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "43552039823",
+    "project_id": "smart-guardian-35816",
+    "storage_bucket": "smart-guardian-35816.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:43552039823:android:7aaefc46eb741548e121fa",
+        "android_client_info": {
+          "package_name": "com.example.smart_guardian"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBk9ck7JfaRTBMOv_YW3cug2xPWSm_PrbY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

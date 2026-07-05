@@ -1,0 +1,32 @@
+{
+  "database": {
+    "rules": "database.rules.json"
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "smart-guardian-35816",
+          "appId": "1:43552039823:android:7aaefc46eb741548e121fa",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "smart-guardian-35816",
+          "configurations": {
+            "android": "1:43552039823:android:7aaefc46eb741548e121fa",
+            "ios": "1:43552039823:ios:b86bfcec47622402e121fa",
+            "macos": "1:43552039823:ios:b86bfcec47622402e121fa",
+            "web": "1:43552039823:web:8bb3768528f6c63de121fa",
+            "windows": "1:43552039823:web:153835921d0d7d26e121fa"
+          }
+        }
+      }
+    }
+  }
+}

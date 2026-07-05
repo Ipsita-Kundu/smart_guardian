@@ -2,14 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 class CameraScreen extends StatefulWidget {
-  const CameraScreen({super.key});
+  final String url;
+  const CameraScreen({super.key, required this.url});
 
   @override
   State<CameraScreen> createState() => _CameraScreenState();
 }
 
 class _CameraScreenState extends State<CameraScreen> {
-
   late final WebViewController controller;
 
   @override
@@ -17,8 +17,17 @@ class _CameraScreenState extends State<CameraScreen> {
     super.initState();
 
     controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(const Color(0x00000000))
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onWebResourceError: (WebResourceError error) {
+            debugPrint('WebView error: ${error.description}');
+          },
+        ),
+      )
       ..loadRequest(
-        Uri.parse("http://192.168.1.100/stream"),
+        Uri.parse(widget.url),
       );
   }
 
