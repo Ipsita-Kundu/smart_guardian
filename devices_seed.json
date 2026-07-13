@@ -1,0 +1,17 @@
+{
+  "device_001": {
+    "name": "Main Controller",
+    "online": true,
+    "type": "gateway"
+  },
+  "device_002": {
+    "name": "Hallway PIR",
+    "online": true,
+    "type": "sensor"
+  },
+  "device_003": {
+    "name": "Kitchen mmWave",
+    "online": false,
+    "type": "sensor"
+  }
+}

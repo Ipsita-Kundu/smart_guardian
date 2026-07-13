@@ -56,6 +56,7 @@ class DefaultFirebaseOptions {
     authDomain: 'smart-guardian-35816.firebaseapp.com',
     storageBucket: 'smart-guardian-35816.firebasestorage.app',
     measurementId: 'G-X7QPV7MCVW',
+    databaseURL: 'https://smart-guardian-35816-default-rtdb.asia-southeast1.firebasedatabase.app',
   );
 
   static const FirebaseOptions macos = FirebaseOptions(
@@ -65,6 +66,7 @@ class DefaultFirebaseOptions {
     projectId: 'smart-guardian-35816',
     storageBucket: 'smart-guardian-35816.firebasestorage.app',
     iosBundleId: 'com.example.smart_guardian',
+    databaseURL: 'https://smart-guardian-35816-default-rtdb.asia-southeast1.firebasedatabase.app',
   );
 
   static const FirebaseOptions ios = FirebaseOptions(
@@ -74,6 +76,7 @@ class DefaultFirebaseOptions {
     projectId: 'smart-guardian-35816',
     storageBucket: 'smart-guardian-35816.firebasestorage.app',
     iosBundleId: 'com.example.smart_guardian',
+    databaseURL: 'https://smart-guardian-35816-default-rtdb.asia-southeast1.firebasedatabase.app',
   );
 
   static const FirebaseOptions windows = FirebaseOptions(

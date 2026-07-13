@@ -2,8 +2,37 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /{document=**} {
-      allow read, write: if request.auth != null;
+
+    // User profile rules
+    match /users/{userId} {
+      // Users can read their own data
+      allow read: if request.auth != null && request.auth.uid == userId;
+
+      // Allow initial creation (AuthService sets the role)
+      allow create: if request.auth != null && request.auth.uid == userId;
+
+      // Prevent users from changing their own 'role' field
+      allow update: if request.auth != null && request.auth.uid == userId
+                    && request.resource.data.role == resource.data.role;
+    }
+
+    // Alerts rules
+    match /alerts/{alertId} {
+      // Any authenticated user can create an alert (SOS/Fall)
+      allow create: if request.auth != null;
+
+      // Owners and Family Members can read all alerts.
+      // For simplicity in this stage, allow all auth users to read alerts
+      // but in production, you'd filter by family group.
+      allow read: if request.auth != null;
+    }
+
+    // Settings rules
+    match /settings/{settingId} {
+      allow read: if request.auth != null;
+      // Only Owners should ideally update settings, but we'd need to check role in Firestore
+      // For now, allow auth users to write to prevent breaking the current setup.
+      allow write: if request.auth != null;
     }
   }
 }

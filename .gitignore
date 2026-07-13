@@ -55,3 +55,7 @@ android/app/debug/
 android/app/profile/
 android/app/release/
 ios/Pods/
+*.local.properties
+local.properties
+.flutter-plugins
+.flutter-plugins-dependencies

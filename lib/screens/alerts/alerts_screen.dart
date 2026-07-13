@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
+import 'alerts_analytics_screen.dart';
 
 class AlertsScreen extends StatefulWidget {
   const AlertsScreen({super.key});
@@ -20,6 +21,18 @@ class _AlertsScreenState extends State<AlertsScreen> {
         backgroundColor: Colors.transparent,
         elevation: 0,
         title: const Text("Alert History"),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.bar_chart),
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const AlertsAnalyticsScreen()),
+              );
+            },
+            tooltip: "View Trends",
+          ),
+        ],
       ),
       body: StreamBuilder<QuerySnapshot>(
         stream: _alertsRef.orderBy('timestamp', descending: true).snapshots(),
@@ -47,6 +60,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
               final type = alert['type'] ?? 'UNKNOWN ALERT';
               final timestamp = alert['timestamp'];
               final location = alert['location'] ?? 'No location';
+              final userEmail = alert['user'] ?? 'Unknown User';
               
               String formattedDate = "Unknown Date";
               try {
@@ -65,30 +79,44 @@ class _AlertsScreenState extends State<AlertsScreen> {
                 formattedDate = "Date error";
               }
 
-              return Card(
-                color: const Color(0xFF1E1E1E),
-                margin: const EdgeInsets.symmetric(vertical: 8),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
-                child: Material(
-                  color: Colors.transparent,
-                  child: ListTile(
-                    leading: const CircleAvatar(
-                      backgroundColor: Colors.redAccent,
-                      child: Icon(Icons.warning, color: Colors.white),
+              return Dismissible(
+                key: Key(doc.id),
+                direction: DismissDirection.endToStart,
+                background: Container(
+                  alignment: Alignment.centerRight,
+                  padding: const EdgeInsets.only(right: 20),
+                  color: Colors.red,
+                  child: const Icon(Icons.delete, color: Colors.white),
+                ),
+                onDismissed: (direction) {
+                  _alertsRef.doc(doc.id).delete();
+                },
+                child: Card(
+                  color: const Color(0xFF1E1E1E),
+                  margin: const EdgeInsets.symmetric(vertical: 8),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: ListTile(
+                      leading: const CircleAvatar(
+                        backgroundColor: Colors.redAccent,
+                        child: Icon(Icons.warning, color: Colors.white),
+                      ),
+                      title: Text(
+                        type.toString().replaceAll('_', ' '),
+                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                      ),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const SizedBox(height: 5),
+                          Text(formattedDate, style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                          Text("Triggered by: $userEmail", style: const TextStyle(color: Colors.blueAccent, fontSize: 11, fontWeight: FontWeight.bold)),
+                          Text("Location: $location", style: const TextStyle(color: Colors.white60, fontSize: 11)),
+                        ],
+                      ),
+                      isThreeLine: true,
                     ),
-                    title: Text(
-                      type.toString().replaceAll('_', ' '),
-                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-                    ),
-                    subtitle: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const SizedBox(height: 5),
-                        Text(formattedDate, style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                        Text("Location: $location", style: const TextStyle(color: Colors.white60, fontSize: 11)),
-                      ],
-                    ),
-                    isThreeLine: true,
                   ),
                 ),
               );

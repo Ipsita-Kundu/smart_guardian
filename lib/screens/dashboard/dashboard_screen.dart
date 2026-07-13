@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -8,9 +9,12 @@ import 'package:sensors_plus/sensors_plus.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import '../../services/firebase_service.dart';
+import '../../services/auth_service.dart';
+import '../../services/notification_service.dart';
 import '../login/login_screen.dart';
 import '../camera/camera_screen.dart';
 import '../alerts/alerts_screen.dart';
+import '../profile/profile_screen.dart';
 import '../settings/settings_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -21,20 +25,26 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
-  final DatabaseReference db = FirebaseDatabase.instance.ref();
-  final securityRef = FirebaseDatabase.instance.ref('security');
+  DatabaseReference? db;
+  DatabaseReference? securityRef;
   final FirebaseService _firebaseService = FirebaseService();
 
   String status = "SAFE";
   bool pir = false;
   bool mmwave = false;
+  bool door = false;
   double batteryLevel = 0.85;
   bool isWifiConnected = true;
+  bool isDatabaseConnected = false;
+  int totalAlertsToday = 0;
+  int activeDevices = 0;
+  String lastMotionDetected = "Never";
+  String userRole = "Guest";
+  bool isLoadingRole = true;
   
   bool _fallDetectionEnabled = false;
   bool _voiceEmergencyEnabled = false;
   final SpeechToText _speech = SpeechToText();
-  bool _isListening = false;
 
   Timer? _countdownTimer;
   int _secondsLeft = 10;
@@ -42,22 +52,180 @@ class _DashboardScreenState extends State<DashboardScreen> {
   String? _pendingAlertType;
 
   StreamSubscription<UserAccelerometerEvent>? _accelerometerSubscription;
+  final List<StreamSubscription> _subscriptions = [];
   DateTime? _lastFallTrigger;
 
   @override
   void initState() {
     super.initState();
-    _setupListeners();
-    _setupFallDetection();
-    _listenToBackgroundService();
+    
+    // Completely skip RTDB initialization on Windows to prevent crashes
+    if (defaultTargetPlatform != TargetPlatform.windows) {
+      final String dbUrl = "https://smart-guardian-35816-default-rtdb.asia-southeast1.firebasedatabase.app";
+      db = FirebaseDatabase.instanceFor(
+        app: FirebaseAuth.instance.app,
+        databaseURL: dbUrl,
+      ).ref();
+      securityRef = db?.child('security');
+
+      _setupListeners();
+      _setupAnalyticsListeners();
+    } else {
+      // Mock data for Windows UI development
+      isDatabaseConnected = true;
+    }
+
+    _loadUserRole();
+    _checkPermissions();
+    _firebaseService.setupPresence();
+    
+    if (!kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS)) {
+      _setupFallDetection();
+      _listenToBackgroundService();
+    }
+  }
+
+  final AuthService _authService = AuthService();
+
+  Future<void> _loadUserRole() async {
+    try {
+      final role = await _authService.getUserRole();
+      if (mounted) {
+        setState(() {
+          userRole = role;
+          isLoadingRole = false;
+        });
+      }
+    } catch (e) {
+      debugPrint("Error loading user role: $e");
+      if (mounted) {
+        setState(() => isLoadingRole = false);
+      }
+    }
+  }
+
+  void _setupAnalyticsListeners() {
+    if (defaultTargetPlatform == TargetPlatform.windows) return;
+
+    final now = DateTime.now();
+    final todayStr = "${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}";
+
+    // Use a query to only fetch today's alerts (more efficient)
+    _subscriptions.add(
+      db!.child('alerts')
+        .orderByChild('timestamp')
+        .startAt(todayStr)
+        .onValue.listen((event) {
+          if (!mounted) return;
+          int count = 0;
+          final value = event.snapshot.value;
+          if (value is Map) {
+            count = value.length;
+          } else if (value is List) {
+            count = value.where((e) => e != null).length;
+          }
+          setState(() => totalAlertsToday = count);
+        })
+    );
+
+    // Unified motion listener for "Last Motion" analytics
+    _subscriptions.add(
+      securityRef!.onValue.listen((event) {
+        if (!mounted || event.snapshot.value == null) return;
+        try {
+          final data = Map<String, dynamic>.from(event.snapshot.value as Map);
+          final sensors = data["sensors"] != null 
+              ? Map<String, dynamic>.from(data["sensors"] as Map)
+              : data;
+          
+          final val = sensors["pir"];
+          if (val == true || val == 1 || val.toString() == "true" || val.toString() == "1") {
+            final time = DateTime.now();
+            setState(() {
+              lastMotionDetected = "${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}";
+            });
+          }
+        } catch (e) {
+          debugPrint("Analytics PIR Error: $e");
+        }
+      })
+    );
+
+    // Load Fall Detection and Voice settings
+    _subscriptions.add(
+      db!.child('settings').onValue.listen((event) {
+        if (!mounted || event.snapshot.value == null) return;
+        try {
+          final data = Map<String, dynamic>.from(event.snapshot.value as Map);
+          setState(() {
+            _fallDetectionEnabled = data['fall_detection'] ?? false;
+            _voiceEmergencyEnabled = data['voice_emergency'] ?? false;
+          });
+          
+          if (_voiceEmergencyEnabled) {
+            _initSpeech();
+          } else {
+            _speech.stop();
+          }
+        } catch (e) {
+          debugPrint("Settings Sync Error: $e");
+        }
+      })
+    );
+
+    // Listen to Active Devices
+    _subscriptions.add(
+      db!.child('devices').onValue.listen((event) {
+        if (!mounted) return;
+        int count = 0;
+        final value = event.snapshot.value;
+        if (value is Map) {
+          // Count devices where 'online' is true
+          value.forEach((key, val) {
+            if (val is Map && val['online'] == true) {
+              count++;
+            }
+          });
+        }
+        setState(() => activeDevices = count);
+      })
+    );
+  }
+
+  Future<void> _initSpeech() async {
+    bool available = await _speech.initialize(
+      onError: (val) => debugPrint('Speech Error: $val'),
+      onStatus: (val) => debugPrint('Speech Status: $val'),
+    );
+    if (available && _voiceEmergencyEnabled) {
+      _startListening();
+    }
+  }
+
+  void _startListening() {
+    _speech.listen(
+      onResult: (val) {
+        if (val.recognizedWords.toLowerCase().contains("help")) {
+          triggerEmergencySOS();
+        }
+      },
+      listenFor: const Duration(seconds: 30),
+      pauseFor: const Duration(seconds: 5),
+      partialResults: true,
+    );
   }
 
   void _listenToBackgroundService() {
-    FlutterBackgroundService().on('fall_detected').listen((event) {
-      if (mounted) {
-        _handleFallDetected();
-      }
-    });
+    if (kIsWeb || (defaultTargetPlatform != TargetPlatform.android && defaultTargetPlatform != TargetPlatform.iOS)) return;
+    try {
+      FlutterBackgroundService().on('fall_detected').listen((event) {
+        if (mounted) {
+          _handleFallDetected();
+        }
+      });
+    } catch (e) {
+      debugPrint("Background service not available: $e");
+    }
   }
 
   @override
@@ -65,146 +233,91 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _speech.stop();
     _countdownTimer?.cancel();
     _accelerometerSubscription?.cancel();
+    for (var sub in _subscriptions) {
+      sub.cancel();
+    }
     super.dispose();
   }
 
   void _setupListeners() {
-    // Listen to Security Sensors
-    securityRef.onValue.listen((event) {
-      if (event.snapshot.value != null) {
+    // Gate all RTDB listeners for Windows to prevent threading crashes
+    if (defaultTargetPlatform == TargetPlatform.windows) {
+      setState(() => isDatabaseConnected = true);
+      return;
+    }
+
+    _subscriptions.add(
+      FirebaseDatabase.instanceFor(
+        app: FirebaseAuth.instance.app,
+        databaseURL: "https://smart-guardian-35816-default-rtdb.asia-southeast1.firebasedatabase.app",
+      ).ref(".info/connected").onValue.listen((event) {
+        if (mounted) {
+          setState(() => isDatabaseConnected = event.snapshot.value == true);
+        }
+      })
+    );
+
+    _subscriptions.add(
+      securityRef!.onValue.listen((event) {
+        if (!mounted || event.snapshot.value == null) return;
         try {
-          final data = Map<String, dynamic>.from(event.snapshot.value as Map);
-          setState(() {
-            status = data["status"] ?? "SAFE";
-            if (data["sensors"] != null) {
-              final sensors = Map<String, dynamic>.from(data["sensors"] as Map);
-              pir = sensors["pir"] ?? false;
-              mmwave = sensors["mmwave"] ?? false;
-            } else {
-              pir = data["pir"] ?? false;
-              mmwave = data["mmwave"] ?? false;
-            }
-          });
-        } catch (e) {
-          debugPrint("Error parsing security data: $e");
-        }
-      }
-    });
-
-    // Listen to Settings for Fall Detection and Voice Emergency Toggle
-    db.child('settings').onValue.listen((event) {
-      if (event.snapshot.value != null) {
-        final data = Map<String, dynamic>.from(event.snapshot.value as Map);
-        final bool newFall = data['fall_detection'] ?? false;
-        final bool newVoice = data['voice_emergency'] ?? false;
-
-        setState(() {
-          _fallDetectionEnabled = newFall;
-          _voiceEmergencyEnabled = newVoice;
-        });
-
-        if (_voiceEmergencyEnabled) {
-          _startVoiceListening();
-        } else {
-          _stopVoiceListening();
-        }
-      }
-    });
-  }
-
-  void _startVoiceListening() async {
-    if (!_voiceEmergencyEnabled || _isListening) return;
-
-    try {
-      bool available = await _speech.initialize(
-        onStatus: (val) {
-          if (!mounted) return;
-          debugPrint('Speech Status: $val');
-          if (val == 'done' || val == 'notListening') {
-            if (mounted) setState(() => _isListening = false);
-            // Re-start listening after a short delay if feature is still enabled
-            Future.delayed(const Duration(seconds: 1), () {
-              if (mounted && _voiceEmergencyEnabled && !_isListening) {
-                _startVoiceListening();
-              }
+          final Object? value = event.snapshot.value;
+          if (value is Map) {
+            final data = Map<String, dynamic>.from(value);
+            final sensors = data["sensors"] != null 
+                ? Map<String, dynamic>.from(data["sensors"] as Map)
+                : data;
+            
+            setState(() {
+              status = data["status"] ?? "SAFE";
+              // Handle flexible truthy values (bool, int 1, or string "1"/"true")
+              pir = sensors["pir"] == true || sensors["pir"] == 1 || sensors["pir"].toString() == "1" || sensors["pir"].toString() == "true";
+              mmwave = sensors["mmwave"] == true || sensors["mmwave"] == 1 || sensors["mmwave"].toString() == "1" || sensors["mmwave"].toString() == "true";
+              door = sensors["door"] == true || sensors["door"] == 1 || sensors["door"].toString() == "1" || sensors["door"].toString() == "true";
             });
           }
-        },
-        onError: (val) {
-          debugPrint('Speech Error: $val');
-          if (mounted) setState(() => _isListening = false);
-        },
-      );
-
-      if (available && mounted) {
-        setState(() => _isListening = true);
-        await _speech.listen(
-          onResult: (val) {
-            String words = val.recognizedWords.toLowerCase();
-            if (words.contains("help") || words.contains("emergency") || words.contains("sos")) {
-              _handleVoiceEmergency();
-            }
-          },
-        );
-      }
-    } catch (e) {
-      debugPrint("Speech initialization failed: $e");
-      if (mounted) setState(() => _isListening = false);
-    }
-  }
-
-  void _stopVoiceListening() {
-    _speech.stop();
-    setState(() => _isListening = false);
-  }
-
-  void _handleVoiceEmergency() {
-    if (_isCountdownActive) return;
-    _startEmergencyCountdown("VOICE_EMERGENCY");
+        } catch (e) {
+          debugPrint("Security Stream Error: $e");
+        }
+      })
+    );
   }
 
   void _setupFallDetection() {
     _accelerometerSubscription = userAccelerometerEventStream().listen((UserAccelerometerEvent event) {
       if (!_fallDetectionEnabled) return;
-
-      // Calculate the magnitude of acceleration
-      // A typical fall creates a spike > 25-30 m/s^2
       double acceleration = (event.x * event.x) + (event.y * event.y) + (event.z * event.z);
-      
-      if (acceleration > 600) { // Approx 25 m/s^2 squared
-        _handleFallDetected();
+      if (acceleration > 600) {
+        if (_lastFallTrigger == null || DateTime.now().difference(_lastFallTrigger!).inSeconds > 30) {
+          _lastFallTrigger = DateTime.now();
+          _handleFallDetected();
+        }
       }
     });
   }
 
   void _handleFallDetected() {
-    // Prevent multiple triggers in a short window
-    final now = DateTime.now();
-    if (_lastFallTrigger != null && now.difference(_lastFallTrigger!).inSeconds < 15) return;
-    
-    _lastFallTrigger = now;
-    
     if (_isCountdownActive) return;
-    _startEmergencyCountdown("FALL_DETECTED");
-  }
-
-  void _startEmergencyCountdown(String alertType) {
     setState(() {
       _isCountdownActive = true;
       _secondsLeft = 10;
-      _pendingAlertType = alertType;
+      _pendingAlertType = "FALL_DETECTION";
     });
+    _startCountdown();
+  }
 
-    _countdownTimer?.cancel();
+  void _startCountdown() {
     _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (_secondsLeft > 1) {
-        setState(() {
+      setState(() {
+        if (_secondsLeft > 0) {
           _secondsLeft--;
-        });
-      } else {
-        _cancelCountdown();
-        triggerEmergencySOS(isFall: alertType == "FALL_DETECTED");
-      }
+        } else {
+          timer.cancel();
+          _isCountdownActive = false;
+          triggerEmergencySOS(isFall: _pendingAlertType == "FALL_DETECTION");
+          _pendingAlertType = null;
+        }
+      });
     });
   }
 
@@ -267,51 +380,78 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Future<void> triggerEmergencySOS({bool isFall = false}) async {
+    final user = FirebaseAuth.instance.currentUser;
+    final String userEmail = user?.email ?? "test-admin@guardian.com";
+    
+    if (userRole == "Guest") {
+      _showSnackBar("SOS Blocked: Unauthorized role.", isError: true);
+      return;
+    }
+    final String alertType = isFall ? "FALL_DETECTED" : "SOS_EMERGENCY";
+    final String timestamp = DateTime.now().toIso8601String();
+
+    _showSnackBar("INITIALIZING SOS BROADCAST...", isError: false);
+    setState(() {
+      status = alertType;
+      pir = true;
+      mmwave = true;
+    });
+
     try {
-      // 1. Get GPS Location
+      if (securityRef != null) {
+        await securityRef!.update({
+          "status": alertType,
+          "sensors/pir": true,
+          "sensors/mmwave": true,
+        });
+      }
+      
       Position? position;
       try {
-        LocationPermission permission = await Geolocator.checkPermission();
-        if (permission == LocationPermission.denied) {
-          permission = await Geolocator.requestPermission();
-        }
-        if (permission == LocationPermission.whileInUse || permission == LocationPermission.always) {
-              position = await Geolocator.getCurrentPosition(
-                locationSettings: AndroidSettings(
-                  accuracy: LocationAccuracy.high,
-                  timeLimit: const Duration(seconds: 5),
-                ),
-              );
-        }
-      } catch (e) {
-        debugPrint("Location error: $e");
-      }
+        position = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.low,
+            timeLimit: Duration(seconds: 3),
+          ),
+        ).catchError((_) => Future<Position>.value(Position(
+              longitude: 0,
+              latitude: 0,
+              timestamp: DateTime.now(),
+              accuracy: 0,
+              altitude: 0,
+              heading: 0,
+              speed: 0,
+              speedAccuracy: 0,
+              altitudeAccuracy: 0,
+              headingAccuracy: 0,
+            )));
+      } catch (_) {}
 
       String location = position != null 
           ? "Lat: ${position.latitude}, Lon: ${position.longitude}" 
-          : "Location Unavailable";
+          : "Location Unknown";
 
-      final timestamp = DateTime.now().toIso8601String();
-      final userEmail = FirebaseAuth.instance.currentUser?.email ?? "Unknown";
-      final alertType = isFall ? "FALL_DETECTED" : "SOS_EMERGENCY";
+      if (db != null) {
+        await db!.child("alerts").push().set({
+          "type": alertType,
+          "timestamp": timestamp,
+          "location": location,
+          "status": "ACTIVE",
+          "user": userEmail,
+        });
+      }
 
-      // 2. Save Alert to Firebase
-      await _firebaseService.addFirestoreAlert(alertType, location: location);
-      await db.child("alerts").push().set({
-        "type": alertType,
-        "timestamp": timestamp,
-        "location": location,
-        "status": "ACTIVE",
-        "user": userEmail,
-      });
-
-      // 3. Fetch Emergency Contact
-      final settingsSnapshot = await db.child("settings").get();
-      String emergencyPhone = "+880123456789"; 
+      _showSnackBar("SOS BROADCASTED TO ALL DEVICES", isError: false);
       
-      if (settingsSnapshot.exists) {
-        final settingsData = Map<String, dynamic>.from(settingsSnapshot.value as Map);
-        emergencyPhone = settingsData["emergency_contact"] ?? emergencyPhone;
+      _firebaseService.addFirestoreAlert(alertType, location: location, userEmail: userEmail).catchError((e) => debugPrint("Firestore Log Fail: $e"));
+
+      String emergencyPhone = "+917031622335";
+      if (db != null) {
+        final settingsSnapshot = await db!.child("settings").get();
+        if (settingsSnapshot.exists) {
+          final settingsData = Map<String, dynamic>.from(settingsSnapshot.value as Map);
+          emergencyPhone = settingsData["emergency_contact"] ?? emergencyPhone;
+        }
       }
 
       final googleMapsUrl = position != null 
@@ -321,14 +461,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
       final message = "${isFall ? "FALL DETECTED!" : "EMERGENCY!"} Smart Guardian Alert\nUser: $userEmail\nLocation: $googleMapsUrl";
       
       final whatsappUrl = Uri.parse("whatsapp://send?phone=$emergencyPhone&text=${Uri.encodeComponent(message)}");
+      final smsUrl = Uri.parse("sms:$emergencyPhone?body=${Uri.encodeComponent(message)}");
       
+      // Trigger WhatsApp Alert
       if (await canLaunchUrl(whatsappUrl)) {
-        await launchUrl(whatsappUrl);
-      } else {
-        final smsUrl = Uri.parse("sms:$emergencyPhone?body=${Uri.encodeComponent(message)}");
-        if (await canLaunchUrl(smsUrl)) {
-          await launchUrl(smsUrl);
-        }
+        await launchUrl(whatsappUrl, mode: LaunchMode.externalApplication);
+      }
+      
+      // Trigger SMS Alert
+      if (await canLaunchUrl(smsUrl)) {
+        await launchUrl(smsUrl);
       }
 
       _showSnackBar("${isFall ? "FALL ALERT" : "SOS ALERT"} SENT!", isError: false);
@@ -338,32 +480,43 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   void _showSnackBar(String message, {bool isError = false}) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.clearSnackBars();
+    messenger.showSnackBar(
       SnackBar(
         content: Text(message),
         backgroundColor: isError ? Colors.red : Colors.green,
-        duration: const Duration(seconds: 3),
+        duration: const Duration(seconds: 4),
         behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.only(bottom: 20, left: 10, right: 10),
       ),
     );
   }
 
   Future<void> _toggleTestAlert() async {
+    if (userRole == "Guest" || securityRef == null || db == null) return;
     try {
       final bool isCurrentlySafe = status == "SAFE";
       final String newStatus = isCurrentlySafe ? "ALERT" : "SAFE";
 
-      // 1. Update Realtime Database (Both status and sensors)
-      await securityRef.update({
+      await securityRef!.update({
         "status": newStatus,
         "sensors/pir": isCurrentlySafe,
         "sensors/mmwave": isCurrentlySafe,
       });
 
-      // 2. Log to Firestore if it's an alert activation
       if (isCurrentlySafe) {
-        await _firebaseService.addFirestoreAlert("TEST_ALERT", location: "Dashboard Manual Test");
+        // 1. Log to Firestore for history
+        await _firebaseService.addFirestoreAlert("TEST_ALERT", location: "Dashboard Manual Test", userEmail: FirebaseAuth.instance.currentUser?.email);
+        
+        // 2. Write to Realtime Database (This triggers the background notification in main.dart)
+        await db!.child("alerts").push().set({
+          "type": "TEST_ALERT",
+          "timestamp": DateTime.now().toIso8601String(),
+          "location": "Dashboard Manual Test",
+          "status": "ACTIVE",
+          "user": FirebaseAuth.instance.currentUser?.email ?? "Tester",
+        });
       }
 
       _showSnackBar("Test Alert: ${isCurrentlySafe ? "ACTIVATED" : "DEACTIVATED"}", isError: !isCurrentlySafe);
@@ -372,25 +525,133 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  Future<void> _checkPermissions() async {
+    bool serviceEnabled;
+    LocationPermission permission;
+
+    serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      if (mounted) _showSnackBar("Location services are disabled.", isError: true);
+      return;
+    }
+
+    permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+      if (permission == LocationPermission.denied) {
+        if (mounted) _showSnackBar("Location permissions are denied", isError: true);
+        return;
+      }
+    }
+    
+    if (permission == LocationPermission.deniedForever) {
+      if (mounted) _showSnackBar("Location permissions are permanently denied.", isError: true);
+      return;
+    }
+  }
+
+  Future<void> _resolveAlert() async {
+    if (userRole != "Owner" || securityRef == null) return;
+    try {
+      await securityRef!.update({
+        "status": "SAFE",
+        "sensors/pir": false,
+        "sensors/mmwave": false,
+        "sensors/door": false,
+      });
+      _showSnackBar("System Reset to SAFE", isError: false);
+    } catch (e) {
+      _showSnackBar("Failed to resolve: $e", isError: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final bool isAlert = status == "ALERT" || status == "INTRUSION" || status == "FALL_DETECTED" || status == "VOICE_EMERGENCY";
+    if (isLoadingRole) {
+      return const Scaffold(
+        backgroundColor: Color(0xFF121212),
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    final bool isAlert = status == "ALERT" || status == "INTRUSION" || status == "FALL_DETECTED" || status == "VOICE_EMERGENCY" || status == "SOS_EMERGENCY";
 
     return Scaffold(
       backgroundColor: const Color(0xFF121212),
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
-        title: const Text("Smart Guardian Dashboard"),
+        leading: GestureDetector(
+          onTap: () {
+            Navigator.push(context, MaterialPageRoute(builder: (_) => const ProfileScreen()))
+                .then((_) => setState(() {})); // Refresh profile info on return
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(8.0),
+            child: CircleAvatar(
+              backgroundColor: Colors.blueAccent.withOpacity(0.2),
+              backgroundImage: FirebaseAuth.instance.currentUser?.photoURL != null 
+                  ? NetworkImage(FirebaseAuth.instance.currentUser!.photoURL!) 
+                  : null,
+              child: FirebaseAuth.instance.currentUser?.photoURL == null 
+                  ? const Icon(Icons.person, size: 20, color: Colors.blueAccent) 
+                  : null,
+            ),
+          ),
+        ),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              FirebaseAuth.instance.currentUser?.displayName ?? "Smart Guardian",
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            Row(
+              children: [
+                const Text("System Status", style: TextStyle(fontSize: 10, color: Colors.white54)),
+                const SizedBox(width: 4),
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: isDatabaseConnected ? Colors.greenAccent : Colors.redAccent,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
         actions: [
           IconButton(
-            onPressed: () async {
-              await FirebaseAuth.instance.signOut();
-              if (!context.mounted) return;
-              Navigator.pushReplacement(
+            onPressed: () {
+              Navigator.push(
                 context,
-                MaterialPageRoute(builder: (context) => const LoginScreen()),
+                MaterialPageRoute(builder: (context) => const ProfileScreen()),
               );
+            },
+            icon: const Icon(Icons.person_outline),
+          ),
+          IconButton(
+            onPressed: () async {
+              try {
+                // 1. Stop background service
+                if (!kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS)) {
+                  FlutterBackgroundService().invoke("stopService");
+                }
+                
+                // 2. Delete FCM token to stop notifications for this user
+                await NotificationService().deleteToken();
+                
+                // 3. Sign out
+                await FirebaseAuth.instance.signOut();
+              } catch (e) {
+                debugPrint("Error during logout: $e");
+              }
+              
+              if (!context.mounted) return;
+              Navigator.pushReplacementNamed(context, '/login');
             },
             icon: const Icon(Icons.logout),
           ),
@@ -401,11 +662,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
         child: Column(
           children: [
             const SizedBox(height: 10),
-            
+            Row(
+              children: [
+                _buildAnalyticsCard(
+                  "Active Devices",
+                  "$activeDevices",
+                  Icons.devices,
+                  Colors.blue,
+                  onTap: () => Navigator.pushNamed(context, '/devices'),
+                ),
+                const SizedBox(width: 10),
+                _buildAnalyticsCard("Alerts Today", "$totalAlertsToday", Icons.notifications_active, Colors.orange),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                _buildAnalyticsCard("Last Motion", lastMotionDetected, Icons.motion_photos_on, Colors.purple),
+                const SizedBox(width: 10),
+                _buildAnalyticsCard("System Status", isAlert ? "Alert 🚨" : "Secure ✅", Icons.shield, isAlert ? Colors.red : Colors.green),
+              ],
+            ),
+            const SizedBox(height: 20),
             if (_isCountdownActive)
               _buildCountdownOverlay(),
-            
-            // System Status Card
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(vertical: 30, horizontal: 20),
@@ -416,83 +696,74 @@ class _DashboardScreenState extends State<DashboardScreen> {
               child: Column(
                 children: [
                   Text(
-                    isAlert ? "🚨 INTRUSION DETECTED" : "✅ SYSTEM SAFE",
-                    style: const TextStyle(
-                      fontSize: 26,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white,
-                    ),
+                    isAlert ? "🚨 SOS ACTIVE" : "✅ SYSTEM SAFE",
+                    style: const TextStyle(fontSize: 26, fontWeight: FontWeight.bold, color: Colors.white),
                   ),
                   const SizedBox(height: 15),
-                  Text("PIR Sensor: ${pir ? "ACTIVE" : "IDLE"}", style: const TextStyle(color: Colors.white70)),
-                  Text("mmWave Sensor: ${mmwave ? "ACTIVE" : "IDLE"}", style: const TextStyle(color: Colors.white70)),
+                  Text("PIR Sensor: ${pir ? "Motion" : "No Motion"}", style: const TextStyle(color: Colors.white70)),
+                  Text("mmWave Sensor: ${mmwave ? "Motion" : "No Motion"}", style: const TextStyle(color: Colors.white70)),
+                  Text("Door Sensor: ${door ? "OPENED" : "CLOSED"}", style: const TextStyle(color: Colors.white70)),
                   Text("WiFi: ${isWifiConnected ? "CONNECTED" : "DISCONNECTED"}", style: const TextStyle(color: Colors.white70)),
                   Text("Battery: ${(batteryLevel * 100).toInt()}%", style: const TextStyle(color: Colors.white70)),
-                  const Divider(color: Colors.white24, height: 20),
-                  Text("Fall Detection: ${_fallDetectionEnabled ? "ON" : "OFF"}", style: TextStyle(color: _fallDetectionEnabled ? Colors.orangeAccent : Colors.white38, fontSize: 12)),
-                  Text("Voice SOS: ${_voiceEmergencyEnabled ? "ON" : "OFF"}", style: TextStyle(color: _voiceEmergencyEnabled ? Colors.blueAccent : Colors.white38, fontSize: 12)),
+                  if (isAlert && userRole == "Owner") ...[
+                    const SizedBox(height: 20),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.white,
+                        foregroundColor: Colors.red,
+                        padding: const EdgeInsets.symmetric(horizontal: 30, vertical: 12),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                      ),
+                      onPressed: _resolveAlert,
+                      icon: const Icon(Icons.check_circle),
+                      label: const Text("MARK AS RESOLVED", style: TextStyle(fontWeight: FontWeight.bold)),
+                    ),
+                  ],
                 ],
               ),
             ),
-
             const SizedBox(height: 30),
-
-            // Sensor Detail Tiles
-            _buildSensorTile(
-              title: "PIR Sensor",
-              subtitle: pir ? "Motion Detected" : "No Motion",
-              icon: pir ? Icons.warning_amber_rounded : Icons.check_circle_outline,
-              active: pir,
-            ),
+            _buildSensorTile(title: "PIR Sensor", subtitle: pir ? "Motion" : "No Motion", icon: pir ? Icons.warning_amber_rounded : Icons.check_circle_outline, active: pir),
             const SizedBox(height: 10),
-            _buildSensorTile(
-              title: "mmWave Sensor",
-              subtitle: mmwave ? "Human Presence" : "No Presence",
-              icon: mmwave ? Icons.warning_amber_rounded : Icons.check_circle_outline,
-              active: mmwave,
-            ),
-
+            _buildSensorTile(title: "mmWave Sensor", subtitle: mmwave ? "Motion" : "No Motion", icon: mmwave ? Icons.warning_amber_rounded : Icons.check_circle_outline, active: mmwave),
+            const SizedBox(height: 10),
+            _buildSensorTile(title: "Door Sensor", subtitle: door ? "Door Opened" : "Door Closed", icon: door ? Icons.sensor_door : Icons.door_front_door, active: door),
             const SizedBox(height: 30),
-
-            // Navigation Action Buttons
             _buildActionButton("VIEW CAMERA", Icons.videocam, () async {
-              final snapshot = await db.child('settings/camera_url').get();
-              final url = snapshot.value?.toString() ?? "http://192.168.1.100";
+              String url = "http://192.168.1.100";
+              if (db != null) {
+                final snapshot = await db!.child('settings/camera_url').get();
+                url = snapshot.value?.toString() ?? url;
+              }
               if (!context.mounted) return;
               Navigator.push(context, MaterialPageRoute(builder: (_) => CameraScreen(url: url)));
             }),
             const SizedBox(height: 15),
-            _buildActionButton("TEST ALERT", Icons.notification_important, _toggleTestAlert),
+            if (userRole == "Owner" || userRole == "Family Member")
+              _buildActionButton("TEST ALERT", Icons.notification_important, _toggleTestAlert),
             const SizedBox(height: 15),
-            _buildActionButton("ALERT HISTORY", Icons.history, () {
-              if (!context.mounted) return;
-              Navigator.push(context, MaterialPageRoute(builder: (_) => const AlertsScreen()));
-            }),
+            if (userRole == "Owner" || userRole == "Family Member")
+              _buildActionButton("ALERT HISTORY", Icons.history, () {
+                if (!context.mounted) return;
+                Navigator.push(context, MaterialPageRoute(builder: (_) => const AlertsScreen()));
+              }),
             const SizedBox(height: 15),
-            _buildActionButton("SETTINGS", Icons.settings, () {
-              if (!context.mounted) return;
-              Navigator.push(context, MaterialPageRoute(builder: (_) => const SettingsScreen()));
-            }),
-
+            if (userRole == "Owner")
+              _buildActionButton("SETTINGS", Icons.settings, () {
+                if (!context.mounted) return;
+                Navigator.push(context, MaterialPageRoute(builder: (_) => const SettingsScreen()));
+              }),
             const SizedBox(height: 40),
-
-            // SOS EMERGENCY BUTTON
-            SizedBox(
-              width: double.infinity,
-              height: 65,
-              child: ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.redAccent,
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
-                  elevation: 8,
-                ),
-                onPressed: triggerEmergencySOS,
-                child: const Text(
-                  "EMERGENCY ALERT (SOS)",
-                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
+            if (userRole == "Owner" || userRole == "Family Member")
+              SizedBox(
+                width: double.infinity,
+                height: 65,
+                child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)), elevation: 8),
+                  onPressed: triggerEmergencySOS,
+                  child: const Text("EMERGENCY ALERT (SOS)", style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white)),
                 ),
               ),
-            ),
             const SizedBox(height: 30),
           ],
         ),
@@ -500,12 +771,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  Widget _buildAnalyticsCard(String title, String value, IconData icon, Color color, {VoidCallback? onTap}) {
+    return Expanded(
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.all(15),
+          decoration: BoxDecoration(color: const Color(0xFF1E1E1E), borderRadius: BorderRadius.circular(15), border: Border.all(color: color.withValues(alpha: 0.3), width: 1)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, color: color, size: 20),
+              const SizedBox(height: 10),
+              Text(value, style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
+              Text(title, style: const TextStyle(color: Colors.white54, fontSize: 12)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildSensorTile({required String title, required String subtitle, required IconData icon, required bool active}) {
     return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF1E1E1E),
-        borderRadius: BorderRadius.circular(15),
-      ),
+      decoration: BoxDecoration(color: const Color(0xFF1E1E1E), borderRadius: BorderRadius.circular(15)),
       child: Material(
         color: Colors.transparent,
         child: ListTile(
@@ -522,11 +811,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       width: 220,
       height: 45,
       child: ElevatedButton.icon(
-        style: ElevatedButton.styleFrom(
-          backgroundColor: const Color(0xFF2A2A2A),
-          foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(25)),
-        ),
+        style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF2A2A2A), foregroundColor: Colors.white, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(25))),
         onPressed: onTap,
         icon: Icon(icon, size: 18),
         label: Text(label, style: const TextStyle(letterSpacing: 1.2, fontSize: 13)),

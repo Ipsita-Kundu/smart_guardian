@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Smart Guardian</string>
+    <string name="additionalFormText">Your feedback helps us improve Smart Guardian. Screen captures and logs will be collected to help diagnose issues.</string>
+    <string name="feedbackMessage">Please describe the issue or suggestion.</string>
+</resources>
